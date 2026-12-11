@@ -1,0 +1,277 @@
+name: Rebuild ProtectedApp
+
+# This workflow is intentionally manual-only. Do not add push or pull_request
+# triggers: each build must be approved by the repository owner first.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_build:
+        description: "Approve one complete build."
+        required: true
+        type: choice
+        default: 'no'
+        options:
+          - 'no'
+          - 'yes'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: >-
+      github.event.inputs.confirm_build == 'yes' &&
+      github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Verify build target
+        shell: bash
+        env:
+          BUILD_REF: ${{ github.ref }}
+          BUILD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          printf 'Build ref: %s\n' "$BUILD_REF"
+          printf 'Expected commit: %s\n' "$BUILD_SHA"
+          actual_sha="$(git rev-parse HEAD)"
+          printf 'Checked out commit: %s\n' "$actual_sha"
+          test "$BUILD_REF" = "refs/heads/main"
+          test "$actual_sha" = "$BUILD_SHA"
+          echo "Build target verified."
+
+
+      - name: Run source regression checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 rebuild/tests/verify_source.py
+          python3 -m unittest discover -s rebuild/tests -p 'test_*.py' -v
+
+      - name: Set up Theos and iOS SDKs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          brew install make ldid xz
+          make_bin="$(brew --prefix make)/libexec/gnubin"
+          export PATH="$make_bin:$PATH"
+          echo "PATH=$PATH" >> "$GITHUB_ENV"
+
+          for tool in make ldid xz; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "Required build tool is not available on PATH: $tool"
+              exit 1
+            fi
+            printf '%s: %s\n' "$tool" "$(command -v "$tool")"
+          done
+
+          xcodebuild -version
+          printf 'Xcode iPhoneOS SDK version: %s\n' "$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "THEOS=$GITHUB_WORKSPACE/theos" >> "$GITHUB_ENV"
+          export THEOS="$GITHUB_WORKSPACE/theos"
+
+          for attempt in 1 2 3 4 5; do
+            rm -rf "$THEOS"
+            if git -c http.version=HTTP/1.1 clone --depth 1 --recursive --shallow-submodules https://github.com/theos/theos.git "$THEOS"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "Theos clone failed after 5 attempts."
+              exit 1
+            fi
+            echo "Theos clone attempt $attempt failed; retrying in 12 seconds..."
+            sleep 12
+          done
+
+          python3 - "$THEOS/bin/gen-commands.pl" <<'PY'
+          from pathlib import Path
+          import sys
+
+          generator = Path(sys.argv[1])
+          source = generator.read_text(encoding="utf-8")
+          old = 'command => join(" ", @ARGV)'
+          new = 'arguments => [@ARGV]'
+          if source.count(old) != 1:
+              raise SystemExit("Unexpected Theos gen-commands.pl format; refusing an unsafe patch.")
+          generator.write_text(source.replace(old, new), encoding="utf-8")
+          print("Theos compile database will preserve exact compiler arguments.")
+          PY
+
+          mkdir -p "$THEOS/sdks"
+          sdk_archive="$RUNNER_TEMP/theos-sdks.tar.gz"
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
+            https://github.com/theos/sdks/archive/refs/heads/master.tar.gz \
+            --output "$sdk_archive"
+          sdk_temp="$RUNNER_TEMP/theos-sdks"
+          rm -rf "$sdk_temp"
+          mkdir -p "$sdk_temp"
+          tar -xzf "$sdk_archive" -C "$sdk_temp"
+          find "$sdk_temp" -type d -name '*.sdk' -prune -exec mv {} "$THEOS/sdks/" ';'
+          iphone_sdk="$(find "$THEOS/sdks" -maxdepth 1 -type d -name 'iPhoneOS*.sdk' -print -quit)"
+          if [ -z "$iphone_sdk" ] || [ ! -f "$iphone_sdk/SDKSettings.plist" ]; then
+            echo "No valid iPhoneOS SDK was installed."
+            exit 1
+          fi
+          printf 'Installed iOS SDK candidate: %s\n' "$iphone_sdk"
+          project_report="$(make -C rebuild --no-print-directory --eval='print-project-paths:;@printf "THEOS_PROJECT_DIR=%s\n" "$(THEOS_PROJECT_DIR)"; env | grep "^PWD="' print-project-paths)"
+          printf '%s\n' "$project_report"
+          expected_project_dir="$GITHUB_WORKSPACE/rebuild"
+          theos_project_dir="$(printf '%s\n' "$project_report" | sed -n 's/^THEOS_PROJECT_DIR=//p')"
+          make_pwd="$(printf '%s\n' "$project_report" | sed -n 's/^PWD=//p')"
+          if [ "$theos_project_dir" != "$expected_project_dir" ] || [ "$make_pwd" != "$expected_project_dir" ]; then
+            echo "Theos project directory and make PWD must both match $expected_project_dir."
+            exit 1
+          fi
+          sdk_report="$(make -C rebuild --no-print-directory --eval='print-selected-sdk:;@printf "THEOS_SYSROOT=%s\nTHEOS_ISYSROOT=%s\nTHEOS_SDK_VERSION=%s\nTHEOS_INCLUDE_SDK_VERSION=%s\n" "$(SYSROOT)" "$(ISYSROOT)" "$(_THEOS_TARGET_SDK_VERSION)" "$(_THEOS_TARGET_INCLUDE_SDK_VERSION)"' print-selected-sdk)"
+          printf '%s\n' "$sdk_report"
+          selected_sysroot="$(printf '%s\n' "$sdk_report" | sed -n 's/^THEOS_SYSROOT=//p')"
+          selected_isysroot="$(printf '%s\n' "$sdk_report" | sed -n 's/^THEOS_ISYSROOT=//p')"
+          selected_sdk_version="$(printf '%s\n' "$sdk_report" | sed -n 's/^THEOS_SDK_VERSION=//p')"
+          selected_include_sdk_version="$(printf '%s\n' "$sdk_report" | sed -n 's/^THEOS_INCLUDE_SDK_VERSION=//p')"
+          if [ -z "$selected_sysroot" ] || [ -z "$selected_isysroot" ] || [ -z "$selected_sdk_version" ] || [ -z "$selected_include_sdk_version" ]; then
+            echo "Theos did not report both selected SDK roots and versions."
+            exit 1
+          fi
+
+          for sdk_pair in "$selected_sysroot:$selected_sdk_version" "$selected_isysroot:$selected_include_sdk_version"; do
+            sdk_root="${sdk_pair%:*}"
+            expected_version="${sdk_pair##*:}"
+            if [ ! -f "$sdk_root/SDKSettings.plist" ]; then
+              echo "Theos selected an SDK without SDKSettings.plist: $sdk_root"
+              exit 1
+            fi
+            actual_version="$(/usr/libexec/PlistBuddy -c 'Print :Version' "$sdk_root/SDKSettings.plist")"
+            if [ "$actual_version" != "$expected_version" ]; then
+              echo "Theos SDK version mismatch: expected $expected_version, found $actual_version at $sdk_root"
+              exit 1
+            fi
+            printf 'Validated Theos SDK root: %s (version %s)\n' "$sdk_root" "$actual_version"
+          done
+          echo "THEOS_SELECTED_SYSROOT=$selected_sysroot" >> "$GITHUB_ENV"
+          echo "THEOS_SELECTED_ISYSROOT=$selected_isysroot" >> "$GITHUB_ENV"
+          echo "Theos and iOS SDKs are ready."
+
+      - name: Build arm64 and arm64e libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          source_report="$(make -C rebuild --no-print-directory \
+            THEOS_CURRENT_INSTANCE=ProtectedApp _THEOS_CURRENT_TYPE=library \
+            print-protectedapp-files)"
+          expected_files_output="$(python3 rebuild/tests/verify_makefile_sources.py \
+            --makefile rebuild/Makefile \
+            --actual-output "$source_report")"
+          if [ -z "$expected_files_output" ]; then
+            echo "The verified Theos source list is empty."
+            exit 1
+          fi
+          expected_file_args=()
+          while IFS= read -r source; do
+            [ -n "$source" ] || continue
+            expected_file_args+=(--expected-file "$source")
+          done <<< "$expected_files_output"
+          if [ "${#expected_file_args[@]}" -eq 0 ]; then
+            echo "No verified Theos source files were supplied to compile database checks."
+            exit 1
+          fi
+          printf 'Verified Theos source list:\n%s\n' "$expected_files_output"
+
+          for arch in arm64 arm64e; do
+            rm -f rebuild/compile_commands.json rebuild/.theos/compile_commands.json.tmp
+            make -C rebuild THEOS_USE_PARALLEL_BUILDING=no ARCHS="$arch" FINALPACKAGE=1 STRIP=0 messages=yes commands 2>&1 | tee "$RUNNER_TEMP/ProtectedApp-$arch-build.log"
+
+            if [ ! -s rebuild/compile_commands.json ]; then
+              echo "Theos did not generate compile_commands.json for $arch."
+              exit 1
+            fi
+            python3 rebuild/tests/verify_theos_sdk_commands.py \
+              --compile-commands rebuild/compile_commands.json \
+              --compile-isysroot "$THEOS_SELECTED_ISYSROOT" \
+              --arch "$arch" \
+              --project-dir "$GITHUB_WORKSPACE/rebuild" \
+              "${expected_file_args[@]}" \
+              --link-log "$RUNNER_TEMP/ProtectedApp-$arch-build.log" \
+              --link-sysroot "$THEOS_SELECTED_SYSROOT"
+
+            built="rebuild/.theos/obj/ProtectedApp.dylib"
+            if [ ! -f "$built" ]; then
+              echo "Theos did not produce its signed ProtectedApp.dylib output for $arch."
+              find rebuild/.theos/obj -maxdepth 2 -type f -name ProtectedApp.dylib -print || true
+              exit 1
+            fi
+            copied="dist/ProtectedApp-$arch.dylib"
+            cp "$built" "$copied"
+            copied_archs="$(lipo -archs "$copied")"
+            if [ "$copied_archs" != "$arch" ]; then
+              echo "Expected copied signed output for $arch, got: $copied_archs"
+              exit 1
+            fi
+          done
+
+      - name: Verify architecture and dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for arch in arm64 arm64e; do
+            file="dist/ProtectedApp-$arch.dylib"
+            test -f "$file"
+            actual_archs="$(lipo -archs "$file")"
+            if [ "$actual_archs" != "$arch" ]; then
+              echo "Expected only $arch, got: $actual_archs"
+              exit 1
+            fi
+
+            load_commands="$(otool -l "$file")"
+            if [[ "$load_commands" != *"LC_CODE_SIGNATURE"* ]]; then
+              echo "The $arch library has no embedded code-signature load command."
+              exit 1
+            fi
+
+            signature_info="$(ldid -h "$file")"
+            printf '%s\n' "$signature_info"
+            if [[ "$signature_info" != *"CodeDirectory v="* || "$signature_info" != *"CDHash="* ]]; then
+              echo "The $arch library has no readable embedded CodeDirectory."
+              exit 1
+            fi
+
+            linked_libraries="$(otool -L "$file")"
+            printf '%s\n' "$linked_libraries"
+            if grep -Eiq 'MobileSubstrate|Ellekit|libhooker' <<< "$linked_libraries"; then
+              echo "The library unexpectedly depends on an injection runtime."
+              exit 1
+            fi
+            undefined_symbols="$(nm -u "$file")"
+            if [[ "$undefined_symbols" == *"MSHookMessageEx"* ]]; then
+              echo "A Substrate hook symbol remains in the library."
+              exit 1
+            fi
+          done
+
+          zip -j dist/ProtectedApp-Rebuild.zip \
+            dist/ProtectedApp-arm64.dylib \
+            dist/ProtectedApp-arm64e.dylib
+          unzip -t dist/ProtectedApp-Rebuild.zip
+          archive_entries="$(unzip -Z1 dist/ProtectedApp-Rebuild.zip | LC_ALL=C sort)"
+          expected_entries="$(printf '%s\n' ProtectedApp-arm64.dylib ProtectedApp-arm64e.dylib | LC_ALL=C sort)"
+          if [ "$archive_entries" != "$expected_entries" ]; then
+            echo "The rebuild archive does not contain exactly the two expected architecture libraries."
+            printf 'Archive entries:\n%s\n' "$archive_entries"
+            exit 1
+          fi
+          ls -lh dist/
+
+      - name: Upload build files
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProtectedApp-Rebuild
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
